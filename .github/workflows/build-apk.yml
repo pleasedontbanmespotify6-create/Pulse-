@@ -1,0 +1,51 @@
+name: Build APK
+on:
+  push: {branches: [main]}
+  workflow_dispatch:
+permissions: {contents: write}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: if [ -f pulse.zip ]; then unzip -o pulse.zip; fi
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: subosito/flutter-action@v2
+        with: {channel: stable, flutter-version: 3.35.7}
+      - name: Prepare Android project
+        run: |
+          flutter create --platforms=android --org app --project-name pulse .
+          rm -f test/widget_test.dart analysis_options.yaml
+          cp ci/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp -r ci/res/. android/app/src/main/res/
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > /tmp/k.jks
+          else
+            echo "KEYSTORE_PASSWORD=pulsepass" >> $GITHUB_ENV
+            keytool -genkeypair -keystore /tmp/k.jks -storepass pulsepass -keypass pulsepass -alias pulse -keyalg RSA -validity 10000 -dname CN=Pulse
+          fi
+          cat >> android/app/build.gradle.kts <<'G'
+          android {
+              signingConfigs { create("personal") {
+                  storeFile = file("/tmp/k.jks")
+                  storePassword = System.getenv("KEYSTORE_PASSWORD")
+                  keyAlias = "pulse"
+                  keyPassword = System.getenv("KEYSTORE_PASSWORD")
+              } }
+              buildTypes { getByName("release") { signingConfig = signingConfigs.getByName("personal") } }
+          }
+          G
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+      - run: flutter build apk --release --split-per-abi --build-number=${{ github.run_number }}
+      - run: flutter build apk --release --build-number=${{ github.run_number }}
+      - uses: actions/upload-artifact@v4
+        with: {name: pulse-apk, path: build/app/outputs/flutter-apk/*.apk}
+      - uses: softprops/action-gh-release@v2
+        with: {tag_name: 'v${{ github.run_number }}', files: build/app/outputs/flutter-apk/*.apk}
+      - run: echo "[Download APK](https://github.com/${{ github.repository }}/releases/download/v${{ github.run_number }}/app-release.apk)" >> $GITHUB_STEP_SUMMARY
